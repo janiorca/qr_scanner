@@ -378,6 +378,31 @@
 
   .error-msg.show { display: block; }
 
+  /* Debug panel */
+  .debug-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1rem 1.2rem;
+    margin-bottom: 1.5rem;
+    font-family: 'Space Mono', monospace;
+    font-size: 0.7rem;
+    color: var(--muted);
+    line-height: 1.8;
+  }
+
+  .debug-panel .debug-title {
+    color: var(--accent2);
+    margin-bottom: 0.4rem;
+    font-size: 0.65rem;
+    letter-spacing: 0.1em;
+  }
+
+  .debug-row { display: flex; justify-content: space-between; }
+  .debug-val { color: var(--text); }
+  .debug-val.ok { color: var(--accent); }
+  .debug-val.err { color: var(--danger); }
+
   /* Footer */
   footer {
     text-align: center;
@@ -484,6 +509,17 @@
     </div>
   </div>
 
+  <!-- Debug panel -->
+  <div class="debug-panel" id="debugPanel">
+    <div class="debug-title">▸ DIAGNOSTICS</div>
+    <div class="debug-row"><span>Camera active</span><span class="debug-val" id="dbCamera">—</span></div>
+    <div class="debug-row"><span>Video ready</span><span class="debug-val" id="dbReady">—</span></div>
+    <div class="debug-row"><span>Frame size</span><span class="debug-val" id="dbSize">—</span></div>
+    <div class="debug-row"><span>Frames scanned</span><span class="debug-val" id="dbFrames">0</span></div>
+    <div class="debug-row"><span>jsQR loaded</span><span class="debug-val" id="dbLib">—</span></div>
+    <div class="debug-row"><span>Last scan attempt</span><span class="debug-val" id="dbLast">—</span></div>
+  </div>
+
   <footer>jsQR · WebRTC · Canvas API</footer>
 </div>
 
@@ -493,34 +529,46 @@
   let stream = null;
   let scanning = false;
   let animFrame = null;
+  let frameCount = 0;
 
-  const video   = document.getElementById('video');
-  const canvas  = document.getElementById('canvas');
-  const ctx     = canvas.getContext('2d', { willReadFrequently: true });
+  const video  = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx    = canvas.getContext('2d', { willReadFrequently: true });
 
+  // --- Debug helpers ---
+  function db(id, val, cls) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = val;
+    el.className = 'debug-val' + (cls ? ' ' + cls : '');
+  }
+
+  // Check jsQR loaded
+  window.addEventListener('load', () => {
+    db('dbLib', typeof jsQR === 'function' ? 'YES' : 'NOT FOUND', typeof jsQR === 'function' ? 'ok' : 'err');
+  });
+
+  // --- Content type detection ---
   function detectType(text) {
-    if (/^https?:\/\//i.test(text))              return 'URL';
-    if (/^BEGIN:VCARD/i.test(text))              return 'VCARD';
-    if (/^WIFI:/i.test(text))                    return 'WIFI';
-    if (/^geo:/i.test(text))                     return 'GEO';
-    if (/^MAILTO:/i.test(text))                  return 'EMAIL';
-    if (/^SMSTO:/i.test(text))                   return 'SMS';
-    if (/^tel:/i.test(text))                     return 'PHONE';
-    if (/^\d+$/.test(text))                      return 'NUMERIC';
+    if (/^https?:\/\//i.test(text))  return 'URL';
+    if (/^BEGIN:VCARD/i.test(text))  return 'VCARD';
+    if (/^WIFI:/i.test(text))        return 'WIFI';
+    if (/^geo:/i.test(text))         return 'GEO';
+    if (/^MAILTO:/i.test(text))      return 'EMAIL';
+    if (/^SMSTO:/i.test(text))       return 'SMS';
+    if (/^tel:/i.test(text))         return 'PHONE';
+    if (/^\d+$/.test(text))          return 'NUMERIC';
     return 'TEXT';
   }
 
   function buildActions(text, type) {
     const actions = document.getElementById('resultActions');
     actions.innerHTML = '';
-
-    // Copy button always present
     const copyBtn = document.createElement('button');
     copyBtn.className = 'btn-action';
     copyBtn.textContent = 'Copy';
     copyBtn.onclick = () => copyText(text);
     actions.appendChild(copyBtn);
-
     if (type === 'URL') {
       const openBtn = document.createElement('button');
       openBtn.className = 'btn-action primary';
@@ -547,14 +595,11 @@
     document.getElementById('resultText').textContent = text;
     document.getElementById('resultType').textContent = type;
     buildActions(text, type);
-
-    const panel = document.getElementById('resultPanel');
-    panel.classList.add('visible');
-
-    // Flash green
+    document.getElementById('resultPanel').classList.add('visible');
     const flash = document.getElementById('successFlash');
     flash.classList.add('show');
     setTimeout(() => flash.classList.remove('show'), 400);
+    db('dbLast', '✓ FOUND: ' + text.slice(0, 24) + (text.length > 24 ? '…' : ''), 'ok');
   }
 
   function copyText(text) {
@@ -567,66 +612,86 @@
 
   function setStatus(state) {
     const dot  = document.getElementById('statusDot');
-    const text = document.getElementById('statusText');
+    const txt  = document.getElementById('statusText');
     if (state === 'scanning') {
       dot.className = 'dot scanning';
-      text.textContent = 'SCANNING';
+      txt.textContent = 'SCANNING';
     } else {
       dot.className = 'dot';
-      text.textContent = 'IDLE';
+      txt.textContent = 'IDLE';
     }
   }
 
+  // --- Main scan loop ---
   function tick() {
     if (!scanning) return;
-    if (video.readyState === video.HAVE_ENOUGH_DATA) {
-      canvas.width  = video.videoWidth;
-      canvas.height = video.videoHeight;
+
+    const readyState = video.readyState;
+    db('dbReady', readyState + ' / 4', readyState >= 3 ? 'ok' : '');
+
+    if (readyState >= 2 && video.videoWidth > 0) {
+      // Cap canvas at 640px wide for performance — jsQR doesn't need full resolution
+      const scale = Math.min(1, 640 / video.videoWidth);
+      canvas.width  = Math.floor(video.videoWidth  * scale);
+      canvas.height = Math.floor(video.videoHeight * scale);
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+      db('dbSize', canvas.width + '×' + canvas.height, 'ok');
+
       const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      frameCount++;
+      db('dbFrames', frameCount);
+
+      // attemptBoth tries both normal and inverted — catches dark-on-light AND light-on-dark
       const code = jsQR(imageData.data, imageData.width, imageData.height, {
-        inversionAttempts: 'dontInvert'
+        inversionAttempts: 'attemptBoth'
       });
+
       if (code) {
         showResult(code.data);
-        // Brief pause after successful scan
         scanning = false;
         setStatus('idle');
         setTimeout(() => {
-          if (stream) {
-            scanning = true;
-            setStatus('scanning');
-            animFrame = requestAnimationFrame(tick);
-          }
+          if (stream) { scanning = true; setStatus('scanning'); animFrame = requestAnimationFrame(tick); }
         }, 2500);
         return;
+      } else {
+        db('dbLast', 'No QR in frame');
       }
     }
+
     animFrame = requestAnimationFrame(tick);
   }
 
+  // --- Toggle camera ---
   async function toggleScanner() {
     const btn = document.getElementById('toggleBtn');
     if (stream) {
-      // Stop
       scanning = false;
       cancelAnimationFrame(animFrame);
       stream.getTracks().forEach(t => t.stop());
       stream = null;
       video.srcObject = null;
+      frameCount = 0;
       btn.textContent = 'START SCANNING';
       btn.classList.remove('stop');
       setStatus('idle');
       document.getElementById('idleOverlay').classList.remove('hidden');
       document.getElementById('scanLine').classList.remove('active');
+      db('dbCamera', 'OFF', 'err');
+      db('dbReady', '—'); db('dbSize', '—'); db('dbFrames', '0'); db('dbLast', '—');
     } else {
-      // Start
       const errEl = document.getElementById('errorMsg');
       errEl.classList.remove('show');
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 1280 } }
-        });
+        // Try rear camera first, fall back to any camera
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { exact: 'environment' } }
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        }
         video.srcObject = stream;
         await video.play();
         scanning = true;
@@ -635,17 +700,18 @@
         setStatus('scanning');
         document.getElementById('idleOverlay').classList.add('hidden');
         document.getElementById('scanLine').classList.add('active');
+        db('dbCamera', 'ON', 'ok');
         animFrame = requestAnimationFrame(tick);
       } catch (e) {
         errEl.textContent = e.name === 'NotAllowedError'
           ? 'Camera access denied. Please allow camera permissions and try again.'
           : 'Could not access camera: ' + e.message;
         errEl.classList.add('show');
+        db('dbCamera', 'ERROR: ' + e.name, 'err');
       }
     }
   }
 
-  // Clean up on unload
   window.addEventListener('beforeunload', () => {
     if (stream) stream.getTracks().forEach(t => t.stop());
   });
